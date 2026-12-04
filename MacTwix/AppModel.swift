@@ -153,7 +153,10 @@ final class AppModel: ObservableObject {
     @Published var checkingUpdate = false
     @Published var downloadingUpdate = false
 
-    private static let currentVersion = "1.0.2"
+    /// Marketing version from the app bundle — keep UI / update checks in sync.
+    static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+    }
     private static let githubRepo = "webgkv/mactwix"
     private let lastUpdateCheckKey = "lastUpdateCheckTimestamp"
 

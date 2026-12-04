@@ -55,7 +55,7 @@ struct MenuView: View {
                     .foregroundStyle(.orange)
                     .clipShape(Capsule())
             }
-            Text("v1.0.1")
+            Text("v\(AppModel.currentVersion)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

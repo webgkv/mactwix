@@ -75,7 +75,7 @@ struct PreferencesView: View {
                 HStack {
                     Text("Version")
                     Spacer()
-                    Text("1.0.1")
+                    Text(AppModel.currentVersion)
                         .onTapGesture {
                             versionTapCount += 1
                             if versionTapCount >= 7 {
