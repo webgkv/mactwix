@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 final class NetworkOps {
@@ -9,13 +10,17 @@ final class NetworkOps {
         return base.appendingPathComponent("tcp-snapshot.json")
     }()
 
+    /// Avoid re-reading all sysctls on every UI poll.
+    private var cachedTCP: [String: String] = [:]
+    private var cachedTCPAt: Date = .distantPast
+    private let tcpCacheTTL: TimeInterval = 30
+    private let lock = NSLock()
+
     func statusDictionary() -> [String: Any] {
-        var tcp: [String: String] = [:]
+        let tcp = tcpValuesCached()
         var optimizedCount = 0
         for setting in FixValues.tcpSettings {
-            let current = sysctlRead(setting.key) ?? "?"
-            tcp[setting.key] = current
-            if current == setting.optimized { optimizedCount += 1 }
+            if tcp[setting.key] == setting.optimized { optimizedCount += 1 }
         }
         return [
             "awdlUp": awdlIsUp(),
@@ -35,6 +40,7 @@ final class NetworkOps {
     func applyTCPOptimized() throws {
         snapshotTCPIfNeeded()
         try apply(values: FixValues.tcpSettings.map { ($0.key, $0.optimized) })
+        invalidateTCPCache()
         HelperState.shared.tcpOptimized = true
         HelperState.shared.save()
     }
@@ -45,6 +51,7 @@ final class NetworkOps {
         } else {
             try apply(values: FixValues.tcpSettings.map { ($0.key, $0.appleDefault) })
         }
+        invalidateTCPCache()
         HelperState.shared.tcpOptimized = false
         HelperState.shared.save()
     }
@@ -60,9 +67,21 @@ final class NetworkOps {
         try applyAWDL(up: false)
     }
 
+    /// Native `getifaddrs` — no process fork.
     func awdlIsUp() -> Bool {
-        let result = run("/sbin/ifconfig", ["awdl0"])
-        return result.stdout.contains("status: active") || result.stdout.contains("<UP,")
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(first) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let name = String(cString: current.pointee.ifa_name)
+            if name == "awdl0" {
+                return (current.pointee.ifa_flags & UInt32(IFF_UP)) != 0
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return false
     }
 
     /// CPU architecture of this helper process (`arm64` / `x86_64`).
@@ -97,6 +116,28 @@ final class NetworkOps {
 
     // MARK: - Private
 
+    private func tcpValuesCached() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if Date().timeIntervalSince(cachedTCPAt) < tcpCacheTTL, !cachedTCP.isEmpty {
+            return cachedTCP
+        }
+        var tcp: [String: String] = [:]
+        for setting in FixValues.tcpSettings {
+            tcp[setting.key] = sysctlReadNative(setting.key) ?? "?"
+        }
+        cachedTCP = tcp
+        cachedTCPAt = Date()
+        return tcp
+    }
+
+    private func invalidateTCPCache() {
+        lock.lock()
+        cachedTCP = [:]
+        cachedTCPAt = .distantPast
+        lock.unlock()
+    }
+
     private func applyAWDL(up: Bool) throws {
         let arg = up ? "up" : "down"
         let result = run("/sbin/ifconfig", ["awdl0", arg])
@@ -109,7 +150,7 @@ final class NetworkOps {
         guard !FileManager.default.fileExists(atPath: stateURL.path) else { return }
         var snap: [String: String] = [:]
         for setting in FixValues.tcpSettings {
-            snap[setting.key] = sysctlRead(setting.key) ?? setting.appleDefault
+            snap[setting.key] = sysctlReadNative(setting.key) ?? setting.appleDefault
         }
         if let data = try? JSONSerialization.data(withJSONObject: snap, options: [.prettyPrinted]) {
             try? data.write(to: stateURL)
@@ -134,10 +175,34 @@ final class NetworkOps {
         }
     }
 
-    private func sysctlRead(_ key: String) -> String? {
-        let result = run("/usr/sbin/sysctl", ["-n", key])
-        guard result.status == 0 else { return nil }
-        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Read a sysctl via the C API — no `/usr/sbin/sysctl` fork.
+    private func sysctlReadNative(_ key: String) -> String? {
+        var size = 0
+        guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+
+        if size == MemoryLayout<Int32>.size {
+            var value: Int32 = 0
+            var sz = size
+            guard sysctlbyname(key, &value, &sz, nil, 0) == 0 else { return nil }
+            return String(value)
+        }
+        if size == MemoryLayout<Int64>.size {
+            var value: Int64 = 0
+            var sz = size
+            guard sysctlbyname(key, &value, &sz, nil, 0) == 0 else { return nil }
+            return String(value)
+        }
+        if size == MemoryLayout<u_long>.size {
+            var value: u_long = 0
+            var sz = size
+            guard sysctlbyname(key, &value, &sz, nil, 0) == 0 else { return nil }
+            return String(value)
+        }
+
+        var buffer = [CChar](repeating: 0, count: size + 1)
+        var sz = size
+        guard sysctlbyname(key, &buffer, &sz, nil, 0) == 0 else { return nil }
+        return String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func run(_ launchPath: String, _ arguments: [String]) -> (status: Int32, stdout: String, stderr: String) {

@@ -75,16 +75,19 @@ DEVELOPMENT_TEAM = YOURTEAMID
 └─────────────┘                       └──────────────────┘
                                              │
                                       ┌──────┴──────┐
-                                      │ sysctl      │
-                                      │ ifconfig    │
-                                      │ pmset       │
-                                      │ lsappinfo   │
+                                      │ sysctlbyname│
+                                      │ getifaddrs  │
+                                      │ ifconfig*   │
+                                      │ pmset*      │
+                                      │ libproc     │
                                       └─────────────┘
+                         * process spawn only on write actions
 ```
 
 - **One-time privilege escalation** via `SMAppService` — no repeated password prompts
 - Helper persists across reboots (`KeepAlive` LaunchDaemon)
-- AWDL Watchdog re-disables `awdl0` every ~2.5s if macOS re-enables it (common on Apple Silicon)
+- AWDL Watchdog re-disables `awdl0` every ~10s if macOS re-enables it (common on Apple Silicon)
+- Helper status/sysctl/AWDL reads use native APIs (no busy `ifconfig`/`sysctl`/`lsappinfo` forking)
 - App auto-launches at login for tray icon visibility
 
 ## Features

@@ -153,7 +153,7 @@ final class AppModel: ObservableObject {
     @Published var checkingUpdate = false
     @Published var downloadingUpdate = false
 
-    private static let currentVersion = "1.0.1"
+    private static let currentVersion = "1.0.2"
     private static let githubRepo = "webgkv/mactwix"
     private let lastUpdateCheckKey = "lastUpdateCheckTimestamp"
 
@@ -169,10 +169,13 @@ final class AppModel: ObservableObject {
             return self.cachedSnapshot.isEmpty ? ["error": "starting"] : self.cachedSnapshot
         }
         refreshHelperStatus()
+        // Background poll is intentionally slow: status reads used to fork
+        // ifconfig + 17× sysctl every 2s and pegged load. Menu onAppear still
+        // refreshes immediately when the user opens the tray.
         refreshTask = Task {
             while !Task.isCancelled {
                 await refreshFromHelper()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
             }
         }
         if !skipUpdates {

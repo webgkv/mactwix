@@ -7,7 +7,9 @@ final class AWDLWatchdog {
     static let shared = AWDLWatchdog()
 
     private var timer: Timer?
-    private let interval: TimeInterval = 2.5
+    /// Native getifaddrs check is cheap; 10s is enough to catch OS re-enable
+    /// without hammering the process table.
+    private let interval: TimeInterval = 10.0
 
     private init() {}
 
@@ -37,6 +39,7 @@ final class AWDLWatchdog {
         }
 
         guard shouldKeepDown else { return }
+        // Native getifaddrs — no ifconfig fork on the quiet path.
         guard NetworkOps.shared.awdlIsUp() else { return }
 
         do {

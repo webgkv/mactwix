@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Watches trigger apps and toggles AWDL. Runs inside the root helper so it
@@ -12,6 +13,11 @@ final class AutoModeEngine {
     private var triggers: Set<String> = []
     private var timer: Timer?
     private var lastTorrentActive: Bool?
+    /// Bundle-ID cache keyed by `.app` path — avoids re-parsing Info.plist every tick.
+    private var bundleIDCache: [String: String] = [:]
+
+    /// Poll interval. Detection uses libproc (no forks); keep modest for responsiveness.
+    private let pollInterval: TimeInterval = 5.0
 
     private init() {}
 
@@ -42,7 +48,7 @@ final class AutoModeEngine {
             return
         }
 
-        let t = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
         RunLoop.current.add(t, forMode: .common)
@@ -70,39 +76,57 @@ final class AutoModeEngine {
     }
 
     private func isAnyTriggerRunning() -> Bool {
-        // Prefer lsappinfo: root LaunchDaemon often cannot see the console
-        // user's apps via NSWorkspace (Intel and Apple Silicon alike).
-        if isAnyTriggerRunningViaLsappinfo() {
-            return true
-        }
+        // Prefer NSWorkspace when visible (cheap, no fork). Root LaunchDaemon
+        // often cannot see the console user's apps — fall back to libproc.
         let wsApps = NSWorkspace.shared.runningApplications
-        return wsApps.contains { app in
+        if wsApps.contains(where: { app in
             guard let bid = app.bundleIdentifier else { return false }
             return triggers.contains(bid)
+        }) {
+            return true
         }
+        return isAnyTriggerRunningViaProc()
     }
 
-    private func isAnyTriggerRunningViaLsappinfo() -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/lsappinfo")
-        process.arguments = ["list"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return false
-        }
-        guard let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) else {
-            return false
-        }
-        for bid in triggers {
-            if output.contains(bid) {
+    /// Scan process list with libproc — no `lsappinfo` / `pgrep` forks.
+    private func isAnyTriggerRunningViaProc() -> Bool {
+        let type = UInt32(PROC_ALL_PIDS)
+        let byteCount = proc_listpids(type, 0, nil, 0)
+        guard byteCount > 0 else { return false }
+
+        let capacity = Int(byteCount) / MemoryLayout<pid_t>.size
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let filled = proc_listpids(type, 0, &pids, byteCount)
+        guard filled > 0 else { return false }
+
+        let count = Int(filled) / MemoryLayout<pid_t>.size
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+
+        for i in 0..<count {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(MAXPATHLEN))
+            guard pathLen > 0 else { continue }
+            let path = String(cString: pathBuf)
+            guard let bundlePath = appBundlePath(fromExecutablePath: path) else { continue }
+            if let bid = bundleID(forAppPath: bundlePath), triggers.contains(bid) {
                 return true
             }
         }
         return false
+    }
+
+    private func appBundlePath(fromExecutablePath path: String) -> String? {
+        guard let range = path.range(of: ".app") else { return nil }
+        return String(path[..<range.upperBound])
+    }
+
+    private func bundleID(forAppPath path: String) -> String? {
+        if let cached = bundleIDCache[path] {
+            return cached
+        }
+        guard let bid = Bundle(path: path)?.bundleIdentifier else { return nil }
+        bundleIDCache[path] = bid
+        return bid
     }
 }
